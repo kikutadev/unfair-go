@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f2eee5">
+<title>反則囲碁。｜プロ級AIに反則で挑戦</title>
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./style.css">
+<link rel="stylesheet" href="./effects.css">
+</head>
+<body>
+<main class="shell">
+<header class="mast">
+  <div class="brand"><h1><button id="brandToTitle" type="button" aria-label="タイトルへ戻る" title="タイトルへ戻る">反則囲碁<span class="brand-dot">。</span></button></h1><p>囲碁AIには、正々堂々と反則で勝つ。</p></div>
+  <div class="engine-label sr-only"><span class="engine-indicator" id="engineIndicator"></span><small id="engineState">起動中</small></div>
+  <nav class="header-actions" aria-label="対局の操作">
+    <button id="hintQuick" type="button" aria-label="ヒントをオンにする" aria-pressed="false" hidden>ヒント</button>
+    <button id="detailsToggle" type="button" aria-controls="gameSidebar" aria-expanded="false" hidden>形勢</button>
+    <details id="gameMenu" class="game-menu">
+      <summary id="menuToggle" aria-label="メニューを開く">☰ <span class="menu-label">メニュー</span></summary>
+      <div class="game-menu-panel">
+        <button id="helpOpen" type="button">遊び方</button>
+        <button id="menuToTitle" type="button">タイトルへ戻る</button>
+        <details id="matchExportPanel" class="match-export" hidden>
+          <summary>棋譜・診断</summary>
+          <div class="match-export-actions">
+            <button id="recordCopy" type="button" hidden>棋譜をコピー</button>
+            <button id="diagnosticCopy" type="button" hidden>診断データをコピー</button>
+          </div>
+        </details>
+      </div>
+    </details>
+  </nav>
+</header>
+<section id="setupScreen" class="setup-screen" aria-labelledby="setupTitle" hidden>
+  <header class="setup-screen-heading"><div class="setup-heading-top"><button id="setupBackTitle" type="button">← タイトルへ戻る</button></div><h2 id="setupTitle" tabindex="-1">対戦条件を決める</h2></header>
+  <div class="preset-options" id="presetOptions" role="group" aria-label="対戦難易度">
+    <button type="button" data-preset="easy" aria-pressed="true"><strong>普通</strong><span>5連打×3回・反則技ぜんぶ</span><small>AI 普通 · ヒントON</small></button>
+    <button type="button" data-preset="normal" aria-pressed="false"><strong>強い</strong><span>3連打×3回・追加技なし</span><small>AI 強い · ヒントON</small></button>
+    <button type="button" data-preset="hard" aria-pressed="false"><strong>最強</strong><span>3連打×1回・追加技なし</span><small>AI 最強 · ヒントOFF</small></button>
+  </div>
+  <button id="customToggle" class="custom-toggle" type="button" aria-expanded="false" aria-controls="setupCustomization"><span>細かくカスタマイズする</span><small id="currentRules">「普通」を選択中</small><b aria-hidden="true">＋</b></button>
+  <div id="setupCustomization" class="setup-customization" hidden>
+    <section class="setup-section" id="setupSection">
+      <div class="section-heading"><h3>細かい対局条件</h3></div>
+      <div class="field mode-field"><label for="size">碁盤</label><select id="size"><option value="9" selected>9路</option><option value="13">13路</option><option value="19">19路</option></select></div>
+      <div class="field mode-field"><label for="aiVisits">AIの強さ</label><select id="aiVisits"><option value="24" selected>普通</option><option value="48">強い</option><option value="96">最強</option></select></div>
+      <p class="setup-note visits-note" id="visitsNote">強くするほどAIは長く考えます。</p>
+      <div class="field"><label for="handicap">先置き</label><output id="handicapLabel">0個</output></div>
+      <input id="handicap" type="range" min="0" max="9" value="0">
+      <div class="field mode-field"><label for="turnMode">連打のルール</label><select id="turnMode"><option value="burst" selected>決戦 · 3連打を限定使用</option><option value="unlimited">自由 · 毎ターン連続着手</option></select></div>
+      <p id="turnModeNote" class="setup-note">普段は黒1手。打つ前に連打を発動。</p>
+      <div class="field"><label for="multi" id="multiTitle">連打中に置ける石</label><output id="multiLabel">5手</output></div>
+      <input id="multi" type="range" min="2" max="5" value="5">
+      <div id="burstCountField"><div class="field"><label for="burstMax">連打の使用可能回数</label><output id="burstMaxLabel">3回</output></div><input id="burstMax" type="range" min="0" max="5" value="3"></div>
+      <div class="field"><label for="bonus">追加の目数</label><output id="bonusLabel">0目</output></div>
+      <input id="bonus" type="range" min="0" max="100" step="10" value="0">
+
+      <p class="setup-note" id="setupNote">先置きする位置は下の盤で指定できます。指定しなかった分は対局開始時に自動配置します。</p>
+      <details id="handicapPlacement" class="handicap-placement" hidden><summary>先置きする位置を選ぶ（任意）</summary><svg id="handicapBoard" viewBox="0 0 760 760" role="group" aria-label="先置き位置を選ぶ盤面"></svg><p id="handicapProgress"></p></details>
+    </section>
+    <section class="setup-power-section" aria-labelledby="setupPowerTitle">
+      <h3 id="setupPowerTitle">追加の反則技</h3>
+      <div class="setup-power-list" role="group" aria-label="追加の反則技">
+        <button type="button" data-setup-power="freeze" aria-pressed="false"><strong>時間停止</strong><span>AIの3ターンを飛ばす</span><small>OFF</small></button>
+        <button type="button" data-setup-power="bomb" aria-pressed="false"><strong>爆弾石</strong><span>周囲3×3の石を消す</span><small>OFF</small></button>
+        <button type="button" data-setup-power="convert" aria-pressed="false"><strong>寝返り</strong><span>白石を黒石に変える</span><small>OFF</small></button>
+        <button type="button" data-setup-power="drop" aria-pressed="false"><strong>石の追加</strong><span>黒石を無料で置く</span><small>OFF</small></button>
+      </div>
+    </section>
+  </div>
+</section>
+<div class="layout">
+  <section class="game-panel" aria-label="対局">
+
+    <div class="board-header">
+      <div><span id="turnLabel">対局準備</span><small id="roundCounter">9路・手数制限なし</small></div>
+      <div class="board-tools"><strong id="movesLeft">先置き 0/2</strong></div>
+    </div>
+    <div class="board-zoom-tools"><button type="button" id="boardZoom" aria-pressed="false" hidden>盤面を拡大</button><span id="boardZoomHelp" hidden>拡大時は盤面を指で動かせます</span></div>
+    <p id="boardControlHelp" class="sr-only">碁盤は矢印キーで交点を選び、Enterまたはスペースで着手できます。</p>
+    <p id="boardCursorStatus" class="sr-only" aria-live="polite"></p>
+    <div class="board-stage">
+      <div class="board-container" id="boardContainer">
+        <svg id="board" viewBox="0 0 760 760" role="group" tabindex="0" aria-label="囲碁盤" aria-describedby="boardControlHelp"></svg>
+      </div>
+      <div id="fxLayer" class="fx-layer" aria-hidden="true"></div>
+    </div>
+    <div class="engine-loading-panel" id="engineLoadingPanel" role="status" aria-live="polite" hidden>
+      <span class="engine-spinner" id="engineSpinner" aria-hidden="true"></span>
+      <div class="engine-loading-copy"><strong id="engineLoadingTitle">プロ級AIを準備しています</strong><span id="engineLoadingDetail">計算エンジンを起動中</span></div>
+      <button id="engineRetry" type="button" hidden>再試行</button>
+    </div>
+    <div class="action-deck" id="actionDeck">
+      <div class="burst-slot"><button id="burstBtn" type="button" class="burst-act" disabled hidden>3連打 ×3</button></div>
+      <div class="actions" id="mainActions">
+        <button id="endTurn" class="primary" disabled>ターン終了 <span aria-hidden="true">→</span></button>
+        <button id="passBtn" disabled>パス</button>
+        <button id="reset" type="button" class="quiet">最初から</button>
+      </div>
+    </div>
+    <div id="matchOutlook" class="match-outlook" aria-label="通常囲碁の参考形勢" hidden>
+      <div class="outlook-line"><span>参考形勢 <small id="outlookState">解析待ち</small></span><strong><span id="outlookBlack">黒 —</span><span id="outlookWhite">白 —</span></strong></div>
+      <div class="outlook-track" role="img" aria-label="黒と白の通常囲碁での参考勝率"><span id="outlookBlackBar"></span></div>
+    </div>
+    <div class="game-status" id="gameStatus">
+      <p id="message" role="status" aria-live="polite">AIを読み込んでいます。</p>
+      <div class="status-line sr-only"><span id="scoreLabel">黒 — : 白 —</span><span id="gamePhase">AI読み込み中</span></div>
+    </div>
+    <div class="quick-powers" id="quickPowers" aria-label="反則技" hidden>
+      <button type="button" data-power="freeze" aria-pressed="false">時間停止 <small data-charge="freeze">1</small></button>
+      <button type="button" data-power="bomb" aria-pressed="false">爆弾 <small data-charge="bomb">1</small></button>
+      <button type="button" data-power="convert" aria-pressed="false">寝返り <small data-charge="convert">2</small></button>
+      <button type="button" data-power="drop" aria-pressed="false">石追加 <small data-charge="drop">3</small></button>
+    </div>
+    <section id="scoringPanel" class="scoring-panel" aria-label="採点" hidden>
+      <h2>採点</h2>
+      <strong id="scoringScore" aria-live="polite"></strong>
+      <p id="scoringAdvice" class="scoring-notice" aria-live="polite" hidden></p>
+      <button type="button" id="adjustScoring" class="scoring-adjust-toggle" hidden>採点を修正</button>
+      <div id="scoringEdit" class="scoring-edit" hidden>
+        <p id="scoringInstruction" class="scoring-instruction">盤上の石をタップして、採点から除外・復帰できます。</p>
+        <button type="button" id="useScoringAdvice" hidden>AIの採点に戻す</button>
+      </div>
+      <div class="scoring-actions">
+        <button type="button" id="confirmScore" class="primary">結果を確定</button>
+        <button type="button" id="resumeGame">対局を続ける</button>
+      </div>
+    </section>
+  </section>
+  <section id="resultPanel" class="result-panel" aria-labelledby="resultTitle" hidden>
+    <div class="result-top">
+      <span class="result-kicker" id="resultKicker">MATCH RESULT / 対局結果</span>
+      <span class="result-opponent">VS プロ級AI</span>
+    </div>
+    <h2 id="resultTitle" tabindex="-1">勝負あり</h2>
+    <strong id="resultMargin"></strong>
+    <p id="resultDetail"></p>
+    <div class="result-quip" aria-label="対局を振り返る一言">
+      <strong id="resultQuip"></strong>
+    </div>
+    <div class="result-facts" aria-label="対局条件">
+      <span id="resultBoardSize"></span>
+      <span id="resultHandicap"></span>
+      <span id="resultCheat"></span>
+      <span id="resultVisits"></span>
+    </div>
+    <div class="result-actions">
+      <button id="share" type="button">共有</button>
+      <button id="imageSave" type="button">画像保存</button>
+      <button id="imageCopy" type="button">画像コピー</button>
+      <button id="retry" class="primary" type="button">再戦</button>
+      <button id="goTitle" type="button">タイトルへ戻る</button>
+    </div>
+  </section>
+  <button id="detailsDismiss" class="details-dismiss" type="button" aria-label="情報を閉じる" hidden></button>
+  <aside class="sidebar" id="gameSidebar">
+    <button id="detailsClose" type="button" hidden>✕ 閉じる</button>
+    <section class="guide" id="guidePanel" aria-label="操作ガイド" hidden>
+          <div class="guide-heading"><span id="guideProgress">1 / 3</span><button type="button" id="guideSkip">練習を終了</button></div>
+          <h2 id="guideTitle"></h2>
+          <p id="guideText"></p>
+          <div class="guide-feedback" id="guideFeedback">光る交点をタップしてみよう</div>
+          <button type="button" id="guideNext" hidden>本番に進む</button>
+    </section>
+    <div id="tacticLine" class="tactic-line" hidden></div>
+    <section class="situation" id="situation" aria-label="AIの形勢評価">
+      <div class="situation-top"><h2>通常囲碁の参考形勢 <small id="situationState">対局開始後に表示</small></h2>
+        <div class="situation-tools"><button id="territoryToggle" type="button" aria-pressed="false">陣地を表示</button><button id="situationRefresh" type="button">更新</button></div>
+      </div>
+      <div class="odds-labels"><span id="blackWinLabel">黒 —</span><span id="whiteWinLabel">白 —</span></div>
+      <div class="odds-track" role="img" aria-label="AIの参考勝率"><div id="blackWinBar" class="odds-black" style="width:50%"></div></div>
+      <div class="situation-details"><strong id="leadEstimate">予想目数差 —</strong><span id="areaNow">現在の面積 —</span></div>
+      <details class="situation-info"><summary>この数字について</summary><p class="situation-caveat">参考勝率は「黒白交互に打った場合」の単発評価で、連続着手・反則技を使う本対局の実際の勝率ではありません。対局の区切りで更新します。追加目数は予想目数差にだけ反映しています。</p></details>
+    </section>
+    <section class="powers-section" id="powersSection">
+      <div class="section-heading"><h2>追加の反則技</h2></div>
+      <div class="powers">
+        <button type="button" data-power="freeze" aria-pressed="false"><b>時間停止</b><span class="power-desc">AIの3ターンを飛ばす</span><span class="charge" id="charge-freeze">1回</span></button>
+        <button type="button" data-power="bomb" aria-pressed="false"><b>爆弾石</b><span class="power-desc">周囲3×3の石を消す</span><span class="charge" id="charge-bomb">1回</span></button>
+        <button type="button" data-power="convert" aria-pressed="false"><b>寝返り</b><span class="power-desc">白石を黒石に変える</span><span class="charge" id="charge-convert">2回</span></button>
+        <button type="button" data-power="drop" aria-pressed="false"><b>石の追加</b><span class="power-desc">黒石を無料で置く</span><span class="charge" id="charge-drop">3回</span></button>
+      </div>
+      <p class="power-help" id="powerHelp">使いたい技をタップしてON / OFFを切り替え</p>
+    </section>
+    <section class="secondary-section" id="secondarySection">
+      <div class="section-heading"><h2>ヒント</h2></div>
+      <label class="toggle-row" for="hint"><span>連続着手の作戦を表示</span><input id="hint" type="checkbox"></label>
+      <p id="hintNote" class="helper-text">ONにすると、白石の捕獲候補と危険な着手を表示します。</p>
+    </section>
+    <section class="record-section" id="recordSection"><div class="section-heading"><h2>戦績</h2></div>
+      <div class="record-line"><b id="record">まだ対局記録はありません。</b></div>
+    </section>
+  </aside>
+</div>
+<div id="setupConfirmBar" class="setup-confirm-bar" hidden>
+  <div class="setup-confirm-inner">
+    <span id="setupEngineStatus" role="status" aria-live="polite"></span>
+    <button id="setupRetry" type="button" hidden>AIの起動を再試行</button>
+    <button id="startBtn" class="primary" type="button" disabled>ルールを確定</button>
+  </div>
+</div>
+<footer>使用モデル: KataGo b10c128（強さは探索回数によって変動） · AIは最大24〜96回の探索 · 黒のみ反則あり · コミ7.5目 · <a href="https://github.com/kikutadev/unfair-go">ソースコード・ライセンス</a></footer>
+<dialog id="conceptDialog" class="concept-dialog" aria-labelledby="conceptTitle">
+  <div class="concept-inner">
+    <p class="concept-eyebrow">UNFAIR GO / 反則囲碁。</p>
+    <h2 id="conceptTitle">プロ級AIを、<em>反則で倒せ。</em></h2>
+    <div class="concept-demo" aria-label="黒石1子から3手を連続で打ち、白石を囲んで捕獲するアニメーション">
+      <div class="concept-demo-board" aria-hidden="true">
+        <span class="cd-black base"></span>
+        <span class="cd-black move-one"></span>
+        <span class="cd-black move-two"></span>
+        <span class="cd-black move-three"></span>
+        <span class="cd-white"></span>
+        <span class="cd-ring"></span>
+        <span class="cd-impact"></span>
+        <span class="cd-spark spark-a"></span>
+        <span class="cd-spark spark-b"></span>
+        <span class="cd-spark spark-c"></span>
+        <span class="cd-capture">奪取！</span>
+      </div>
+      <div class="concept-demo-description">
+        <span class="concept-demo-mini">プロ級AIは</span>
+        <strong class="concept-ai-one">1手</strong>
+        <span class="concept-demo-vs">VS</span>
+        <span class="concept-demo-mini concept-you-label">あなたは</span>
+        <strong class="concept-you-burst"><span>3</span>連打</strong>
+        <span class="concept-demo-tagline">3手で囲んで、一気に奪え。</span>
+      </div>
+    </div>
+    <p class="concept-rule">普通に打つだけでは勝てない。<br>いつ反則を使うか、それが勝負。</p>
+    <div class="concept-actions"><button type="button" id="conceptPlay">対局する <span aria-hidden="true">→</span></button><button type="button" id="conceptPractice">操作を練習する</button><button type="button" id="conceptRecords">戦績</button></div>
+    <nav class="concept-nav" aria-label="ゲームリンク"><a href="https://games.kikuta.dev/">ゲーム一覧へ</a><a href="https://games.kikuta.dev/games/unfair-go/">作品ページ</a></nav>
+  </div>
+</dialog>
+<dialog id="leaveDialog" class="leave-dialog" aria-labelledby="leaveTitle">
+  <h2 id="leaveTitle">対局を終了しますか？</h2>
+  <p id="leaveMessage">進行中の対局は失われます。</p>
+  <form method="dialog" class="leave-actions">
+    <button type="submit" id="leaveCancel" value="cancel">対局を続ける</button>
+    <button type="submit" id="leaveProceed" value="discard">破棄して戻る</button>
+  </form>
+</dialog>
+<dialog id="recordsDialog" class="records-dialog" aria-labelledby="recordsTitle">
+  <header class="records-header"><div><span>YOUR RECORD / 反則囲碁。</span><h2 id="recordsTitle">戦績</h2></div><button id="recordsClose" type="button">✕ 戻る</button></header>
+  <div class="records-totals" aria-label="保存済みの勝敗">
+    <div><small>勝利</small><strong id="recordsWins">0</strong><span>勝</span></div>
+    <div><small>敗北</small><strong id="recordsLosses">0</strong><span>敗</span></div>
+  </div>
+  <div class="records-history-heading"><h3>対局履歴</h3><small>保存された棋譜から再生</small></div>
+  <p class="records-status" id="recordsStatus" role="status">読み込み中…</p>
+  <div class="records-list" id="recordsList"></div>
+</dialog>
+<dialog id="helpDialog" class="rules-dialog" aria-labelledby="rulesTitle">
+  <div class="rules-heading"><h2 id="rulesTitle">遊び方とルール</h2><button id="helpClose" type="button" aria-label="閉じる">閉じる</button></div>
+  <div class="rules-body">
+    <section><h3>勝ち方</h3><p>あなたは黒、AIは白です。碁盤の<strong>線が交差している場所</strong>に石を置きます。石で囲まれた空き場所が陣地です。最後は<strong>自分の石の数＋囲った空き場所</strong>で得点を計算します。黒の追加目数も加えます。白には先手の有利さを調整する7.5点が付きます。</p></section>
+    <section><h3>石の取り方</h3><p>石の<strong>上下左右にある空き場所</strong>は「呼吸点」と呼びます。四方の空き場所をすべて相手の石で塞がれた石は、盤面から取り除かれます。上下左右につながる同色の石は一団として扱います。斜め同士はつながりません。自分の石を自滅させる手と、同じ局面を繰り返す手は打てません。実際の取り方は最初の練習で体験できます。</p></section>
+    <section><h3>ハンデと反則技</h3><p>開始前に黒石を0〜9個先置きできます。9路の標準ルールは普段1手、着手する前にだけ「3連打」を3回まで発動できます。普通の1手を置いたら自動でAIの番になります。自由設定では毎ターン最大5手まで着手可能です。時間停止はAIの3ターンを飛ばし、爆弾は3×3の石を消去、寝返りは白石を黒へ変更、石追加は黒石を無料で置きます。</p></section>
+    <section><h3>勝負の終わり</h3><p>ラウンド数や総着手数による強制決着はありません。黒と白が続けてパスすると、AIが死石を推定して除外し、得点を表示します。問題なければ「結果を確定」。判定が違う場合は「採点を修正」から石の一団をタップして除外・復帰できます。AIの推定から変更した結果やAIの採点に失敗した結果は参考扱いとなり、戦績には残りません。まだ打ちたい場合は「対局を続ける」で再開できます。「ターン終了」はパスにはなりません。</p></section>
+    <section><h3>形勢とヒント</h3><p>黒・白の勝率と予想目数差はAIの<strong>通常の交互着手を前提とした参考値</strong>です。反則技や連続着手による今後の利益まで読んだ勝率ではありません。「陣地を表示」でAIが黒・白の支配地と予想する場所を淡く示せます。「ヒント」は有力候補を最大3点表示します。</p></section>
+  </div>
+  <div class="rules-actions"><button id="guideReplay" type="button">操作ガイドを最初から</button><button id="helpDone" type="button">対局に戻る</button></div>
+</dialog>
+<div id="resultCurtain" class="result-curtain" hidden aria-live="assertive"><div class="result-curtain-inner"><p id="resultCurtainKicker">対局終了</p><strong id="resultCurtainTitle">勝利!!</strong><strong id="resultCurtainMargin"></strong><span id="resultCurtainScore"></span><button id="resultCurtainNext" type="button">結果を見る ↓</button></div><div id="resultParticles" class="result-particles" aria-hidden="true"></div></div>
+<dialog id="replayDialog" class="replay-dialog" aria-labelledby="replayTitle">
+  <header class="replay-header"><div><span class="replay-eyebrow">MATCH FILM</span><h2 id="replayTitle">対局リプレイ</h2></div><button type="button" id="replayClose" aria-label="リプレイを閉じる">✕ 閉じる</button></header>
+  <div class="replay-arena"><div class="board-stage"><div class="board-container replay-board-container" id="replayBoardContainer"><svg id="replayBoard" viewBox="0 0 760 760" role="img" aria-label="リプレイ碁盤"></svg></div><div class="fx-layer" id="replayFxLayer" aria-hidden="true"></div></div></div>
+  <div class="replay-readout"><strong id="replayCaption" aria-live="polite">対局開始</strong><span id="replayStep">0 / 0</span></div>
+  <input id="replaySeek" type="range" min="0" max="0" value="0" aria-label="棋譜の再生位置">
+  <div class="replay-controls"><button id="replayPrev" type="button" aria-label="一手戻る">◀</button><button id="replayPlay" type="button" class="replay-primary">Ⅱ 一時停止</button><button id="replayNext" type="button" aria-label="一手進む">▶</button><select id="replaySpeed" aria-label="再生速度"><option value="0.5">×0.5</option><option value="1" selected>×1</option><option value="2">×2</option></select><button id="replayHighlights" type="button">⚡ 見せ場へ</button></div>
+  <p class="replay-note">実際の対局を記録した映像表現です。再生しても対局の盤面や戦績は変わりません。</p>
+</dialog>
+</main>
+<script type="module" src="./game.mjs"></script>
+</body>
+</html>

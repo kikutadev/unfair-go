@@ -1,0 +1,1 @@
+Browser-only KataGo Search/AsyncBot WASM (kataeval-mt.js / kataeval-mt.wasm) and b10c128 model. Rebuild: scripts/build-katago-official-wasm.sh. Requires cross-origin isolation for threads. No server AI or fallback PUCT.

@@ -1,0 +1,328 @@
+diff --git a/cpp/kataeval/kataeval.cpp b/cpp/kataeval/kataeval.cpp
+index 703702e..132ab87 100644
+--- a/cpp/kataeval/kataeval.cpp
++++ b/cpp/kataeval/kataeval.cpp
+@@ -64,6 +64,7 @@ const int KGE_MAX_BATCH = 16;  // batched eval: per-batch GPU latency is ~fixed,
+ std::string gModelPath;            // stashed by kgeLoad so the NNEvaluator can load it
+ bool gWantFp16 = false;            // opt-in fp16 (kgeSetFp16) — default off; fp16 overflows
+                                    // the trunk on g170 nets, but is ~2x on fp16-stable nets
++bool gAllowRootPass = true; // avoid treating premature pass as a reasonable white move
+ int gGumbelN = 0;                  // kgeSearch root selection: 0 = PUCT; >0 = Gumbel-top-N + sequential halving
+ float gPolicyOptimism = 0.0f;      // policy optimism blend for v>=12 nets (kgeSetPolicyOptimism); 0 = plain policy
+ #ifdef KGE_THREADS
+@@ -91,15 +92,15 @@ struct SNode {
+ void freeTree(SNode* n) { if(!n) return; for(SNode* c : n->children) freeTree(c); delete n; }
+ 
+ // White-perspective utility from win/loss/noResult logits: pWin - pLoss in [-1,1].
+-double whiteUtil(float wL, float lL, float nL) {
++double whiteUtil(float wL, float lL, float nL, Player nextPla) {
+   double m = std::max(wL, std::max(lL, nL));
+   double a = std::exp((double)wL - m), b = std::exp((double)lL - m), c = std::exp((double)nL - m);
+-  return (a - b) / (a + b + c);
++  return (nextPla == P_WHITE ? 1.0 : -1.0) * (a - b) / (a + b + c);
+ }
+ 
+ // Expand a leaf: its legal top-K policy moves become children (priors softmaxed over K).
+ void expandNode(SNode* node, const float* policyLogits, const Board& board,
+-                const BoardHistory& hist, Player pla, int topK) {
++                const BoardHistory& hist, Player pla, int topK, bool allowPass = true) {
+   const int hw = gXLen * gYLen;
+   std::vector<std::pair<float,int>> cand;  // (logit, move)
+   cand.reserve(hw + 1);
+@@ -108,7 +109,7 @@ void expandNode(SNode* node, const float* policyLogits, const Board& board,
+       Loc loc = Location::getLoc(x, y, gXLen);
+       if(hist.isLegal(board, loc, pla)) cand.push_back({policyLogits[y*gXLen + x], y*gXLen + x});
+     }
+-  cand.push_back({policyLogits[hw], -1});  // pass is always legal
++  if(allowPass) cand.push_back({policyLogits[hw], -1}); // pass is legal, but may be excluded at root
+   int K = std::min((int)cand.size(), topK);
+   std::partial_sort(cand.begin(), cand.begin() + K, cand.end(),
+                     [](const std::pair<float,int>& a, const std::pair<float,int>& b){ return a.first > b.first; });
+@@ -153,6 +154,7 @@ KATAEVAL_EXPORT int kgeModelVersion(void) { return gModelVersion; }
+ KATAEVAL_EXPORT void kgeSetFp16(int v) { gWantFp16 = (v != 0); }
+ // kgeSearch root selection: n<=0 -> PUCT (default). n>0 -> Gumbel-top-n + sequential
+ // halving (Danihelka 2022) — stronger at low visits. Typical n = 16.
++KATAEVAL_EXPORT void kgeSetRootPassAllowed(int allow) { gAllowRootPass = (allow != 0); }
+ KATAEVAL_EXPORT void kgeSetGumbel(int n) { gGumbelN = n > 0 ? n : 0; }
+ // Policy optimism blend for modelVersion >= 12 nets (an "optimism" policy channel). 0 =
+ // plain policy (KataGo's default); >0 blends p + (pOpt - p)*optimism toward the optimistic
+@@ -300,10 +302,20 @@ KATAEVAL_EXPORT int kgeEval(const int* stones, int pla, double komi,
+ // (gtp.cpp): place the stones, then start the history with the opponent to move. moveLocs[i]
+ // is y*xLen+x (or < 0 for a pass); moveCols[i] is 1 (black) / 2 (white).
+ static void buildBoardHist(const int* moveLocs, const int* moveCols, int numMoves, double komi,
+-                           Board& board, BoardHistory& hist) {
++                           Board& board, BoardHistory& hist, Player rootPla = P_WHITE) {
+   Rules rules = Rules::getTrompTaylorish();
+   rules.komi = (float)komi;
+   board = Board(gXLen, gYLen);
++  if(numMoves == -1 && moveLocs != nullptr) {
++    // Exact post-cheat board: do not invent alternating Go history.
++    for(int y = 0; y < gYLen; y++) for(int x = 0; x < gXLen; x++) {
++      int c = moveLocs[y*gXLen+x];
++      if(c == P_BLACK || c == P_WHITE)
++        board.setStone(Location::getLoc(x, y, gXLen), (Color)c);
++    }
++    hist = BoardHistory(board, rootPla, rules, 0);
++    return;
++  }
+   auto toLoc = [](int mv) {
+     return (mv < 0) ? Board::PASS_LOC : Location::getLoc(mv % gXLen, mv / gXLen, gXLen);
+   };
+@@ -415,7 +427,7 @@ static void simulateForced(SNode* root, int forceRootChild, const Board& rootBoa
+   }
+   std::vector<const Board*> bp{&board}; std::vector<const BoardHistory*> hp{&hist}; std::vector<Player> pl{pla};
+   evalBatch(bp, hp, pl, polBuf, valBuf);
+-  double wu = whiteUtil(valBuf[0], valBuf[1], valBuf[2]);
++  double wu = whiteUtil(valBuf[0], valBuf[1], valBuf[2], pla);
+   if(!node->expanded) expandNode(node, polBuf, board, hist, pla, topK);
+   for(SNode* n : path) { n->valueSumWhite += wu; n->visits++; }
+ }
+@@ -487,7 +499,21 @@ KATAEVAL_EXPORT int kgeSearch(const int* moveLocs, const int* moveCols, int numM
+     const int topK = 32;
+     const double cPUCT = 1.1;            // KataGo / AlphaZero exploration constant
+     Board rootBoard; BoardHistory rootHist;
+-    buildBoardHist(moveLocs, moveCols, numMoves, komi, rootBoard, rootHist);
++    if(numMoves == -1 && moveLocs != nullptr) {
++      // Unfair Go: consecutive black moves and magic edits are not legal Go history.
++      // Build the true visible position as a new search root, never replay fake moves.
++      rootBoard = Board(gXLen, gYLen);
++      for(int y = 0; y < gYLen; y++) for(int x = 0; x < gXLen; x++) {
++        const int stone = moveLocs[y * gXLen + x];
++        if(stone == 1 || stone == 2)
++          rootBoard.setStone(Location::getLoc(x, y, gXLen), (Color)stone);
++      }
++      Rules rules = Rules::getTrompTaylorish();
++      rules.komi = (float)komi;
++      rootHist = BoardHistory(rootBoard, (Player)toPla, rules, 0);
++    } else {
++      buildBoardHist(moveLocs, moveCols, numMoves, komi, rootBoard, rootHist);
++    }
+     Player rootPla = (Player)toPla;
+ 
+     SNode* root = new SNode();
+@@ -501,8 +527,8 @@ KATAEVAL_EXPORT int kgeSearch(const int* moveLocs, const int* moveCols, int numM
+       std::vector<const BoardHistory*> hp{&rootHist};
+       std::vector<Player> pl{rootPla};
+       evalBatch(bp, hp, pl, polBuf.data(), valBuf.data());
+-      expandNode(root, polBuf.data(), rootBoard, rootHist, rootPla, topK);
+-      root->valueSumWhite += whiteUtil(valBuf[0], valBuf[1], valBuf[2]);
++      expandNode(root, polBuf.data(), rootBoard, rootHist, rootPla, topK, gAllowRootPass);
++      root->valueSumWhite += whiteUtil(valBuf[0], valBuf[1], valBuf[2], rootPla);
+       root->visits++; totalVisits++;
+     }
+ 
+@@ -550,7 +576,7 @@ KATAEVAL_EXPORT int kgeSearch(const int* moveLocs, const int* moveCols, int numM
+       evalBatch(bp, hp, plas, polBuf.data(), valBuf.data());
+       for(int i = 0; i < B; i++) {
+         SNode* leaf = leaves[i];
+-        double wu = whiteUtil(valBuf[i*5+0], valBuf[i*5+1], valBuf[i*5+2]);
++        double wu = whiteUtil(valBuf[i*5+0], valBuf[i*5+1], valBuf[i*5+2], plas[i]);
+         if(!leaf->expanded) expandNode(leaf, polBuf.data() + (size_t)i * (hw + 1), boards[i], hists[i], plas[i], topK);
+         for(SNode* n : paths[i]) { n->valueSumWhite += wu; n->visits++; n->virtualLoss--; }
+         totalVisits++;
+@@ -591,6 +617,17 @@ KATAEVAL_EXPORT int kgeSearch(const int* moveLocs, const int* moveCols, int numM
+   }
+ }
+ 
++// Search an arbitrary board using KataGo b10 neural evaluations and multi-ply PUCT.
++// The dedicated ABI makes the non-alternating "cheat" board semantics explicit.
++KATAEVAL_EXPORT int kgeSearchBoard(const int* stones, int toPla, double komi,
++                                   int maxVisits, double maxTimeMs,
++                                   int* bestMoveOut, float* winrateOut,
++                                   int* pvOut, int pvCap, int* pvLenOut, int* visitsOut) {
++  if(stones == nullptr) { gErr = "null stones"; return 0; }
++  return kgeSearch(stones, nullptr, -1, toPla, komi, maxVisits, maxTimeMs,
++                   bestMoveOut, winrateOut, pvOut, pvCap, pvLenOut, visitsOut);
++}
++
+ #ifdef KGE_THREADS
+ // ---- Real KataGo engine (Path A) -------------------------------------------
+ // ONE NNEvaluator (1 server thread owns the WebGPU device — init deferred to
+@@ -609,7 +646,7 @@ static bool ensureKataEngine() {
+   gNNEval = new NNEvaluator(
+     "kge", gModelPath, "", &kgeLogger(),
+     KGE_MAX_BATCH, gXLen, gYLen,
+-    /*requireExactNNLen*/true, /*inputsUseNHWC*/false,  // WebGPU = NCHW
++    /*requireExactNNLen*/true, /*inputsUseNHWC*/gUseNHWC, // Eigen CPU needs NHWC; WebGPU needs NCHW
+     /*nnCacheSizePowerOfTwo*/16, /*nnMutexPoolSizePowerofTwo*/14,  // 64K entries: plenty
+     // for browser searches (a few k visits), vs the desktop 1M that could reach GBs of
+     // cached NNOutputs (ownership+policy) on big nets — a prime cause of the fragile
+@@ -798,7 +835,7 @@ KATAEVAL_EXPORT int kgeEvalSeqKata(const int* moveLocs, const int* moveCols, int
+     if(!ensureKataEngine()) { gErr = "engine init failed"; return 0; }
+     stopPonder();
+     Board board; BoardHistory hist;
+-    buildBoardHist(moveLocs, moveCols, numMoves, komi, board, hist);
++    buildBoardHist(moveLocs, moveCols, numMoves, komi, board, hist, (Player)toPla);
+     MiscNNInputParams nnInputParams; nnInputParams.policyOptimism = gPolicyOptimism;
+     NNResultBuf buf;
+     gNNEval->evaluate(board, hist, (Player)toPla, nnInputParams, buf,
+@@ -836,14 +873,14 @@ static bool prepareSearch(const int* moveLocs, const int* moveCols, int numMoves
+   size_t common = 0;
+   while(common < gBotLine.size() && common < newLine.size() && gBotLine[common] == newLine[common]) common++;
+   bool reused = false;
+-  if(gBot->getSearch()->getRootNode() != NULL && common == gBotLine.size()) {
++  if(numMoves >= 0 && gBot->getSearch()->getRootNode() != NULL && common == gBotLine.size()) {
+     reused = true;
+     for(size_t i = common; i < newLine.size() && reused; i++)
+       if(!gBot->makeMove(newLine[i].first, newLine[i].second)) reused = false;
+   }
+   if(!reused) {
+     Board board; BoardHistory hist;
+-    buildBoardHist(moveLocs, moveCols, numMoves, komi, board, hist);
++    buildBoardHist(moveLocs, moveCols, numMoves, komi, board, hist, rootPla);
+     gBot->setPosition(rootPla, board, hist);
+   }
+   gBotLine = newLine;
+@@ -917,13 +954,34 @@ KATAEVAL_EXPORT int kgeSearchKata(const int* moveLocs, const int* moveCols, int
+ // during ponder too. One continuous search per phase (no per-slice restarts).
+ KATAEVAL_EXPORT int kgeSearchBegin(const int* moveLocs, const int* moveCols, int numMoves,
+                                    int toPla, double komi, int maxVisits, double maxTimeMs,
+-                                   int numSearchThreads) {
++                                   int numSearchThreads,
++                                   const int* forbiddenLocs, int forbiddenCount) {
+   if(gModelPath.empty()) { gErr = "not loaded"; return 0; }
+   try {
+     Player rootPla = (Player)toPla;
+     gPollPla.store(rootPla);
+     if(!prepareSearch(moveLocs, moveCols, numMoves, rootPla, komi, maxVisits, maxTimeMs,
+                       numSearchThreads, /*ponderMode*/true)) return 0;
++    // When magic or bursts invalidate ordinary history, KataGo starts from the
++    // exact board. The browser still enforces positional superko from the
++    // complete match; prohibit those root moves *inside official KataGo search*.
++    // Depth 1 only: the AI's later hypothetical moves have normal search rules.
++    int n = gXLen * gYLen;
++    if(forbiddenCount < 0 || forbiddenCount > n || (forbiddenCount && !forbiddenLocs)) {
++      gErr = "invalid forbidden root moves"; return 0;
++    }
++    std::vector<int> blackAvoid, whiteAvoid;
++    if(forbiddenCount > 0) {
++      std::vector<int>& avoid = rootPla == P_WHITE ? whiteAvoid : blackAvoid;
++      avoid.assign(Board::MAX_ARR_SIZE, 0);
++      for(int i = 0; i < forbiddenCount; i++) {
++        int pt = forbiddenLocs[i];
++        if(pt < 0 || pt >= n) { gErr = "invalid forbidden point"; return 0; }
++        avoid[decodeLoc(pt)] = 1;
++      }
++    }
++    // Reset exclusions on the next unrelated search, too.
++    gBot->setAvoidMoveUntilByLoc(blackAvoid, whiteAvoid);
+ 
+     gSearchDone = false;
+     gSearchBestLoc.store(Board::NULL_LOC);
+diff --git a/cpp/kataeval/kataeval.h b/cpp/kataeval/kataeval.h
+index 37e0d13..d4f3b9d 100644
+--- a/cpp/kataeval/kataeval.h
++++ b/cpp/kataeval/kataeval.h
+@@ -62,8 +62,16 @@ int kgeSearch(const int* moveLocs, const int* moveCols, int numMoves,
+               int toPla, double komi, int maxVisits, double maxTimeMs,
+               int* bestMoveOut, float* winrateOut,
+               int* pvOut, int pvCap, int* pvLenOut, int* visitsOut);
++// Search the exact supplied 19x19 stone arrangement. Consecutive stone placements
++// and magic edits are treated as a fresh root rather than fabricated Go history.
++int kgeSearchBoard(const int* stones, int toPla, double komi,
++                   int maxVisits, double maxTimeMs,
++                   int* bestMoveOut, float* winrateOut,
++                   int* pvOut, int pvCap, int* pvLenOut, int* visitsOut);
++
+ // kgeSearch root move selection: n<=0 = PUCT (default); n>0 = Gumbel-top-n + sequential
+ // halving (Danihelka 2022), stronger at low visits. Typical n = 16. Applies to kgeSearch.
++void kgeSetRootPassAllowed(int allow);
+ void kgeSetGumbel(int n);
+ // Policy optimism blend for modelVersion >= 12 nets. 0 = plain policy channel 0 (default);
+ // >0 blends p + (pOpt - p)*optimism toward the optimistic policy. Applies to eval + search.
+@@ -93,7 +101,8 @@ int kgeSearchKata(const int* moveLocs, const int* moveCols, int numMoves,
+ // Then kgePonderBegin starts a real background ponder (keep polling); kgeStopSearch
+ // halts before a new request.
+ int kgeSearchBegin(const int* moveLocs, const int* moveCols, int numMoves,
+-                   int toPla, double komi, int maxVisits, double maxTimeMs, int numSearchThreads);
++                   int toPla, double komi, int maxVisits, double maxTimeMs, int numSearchThreads,
++                   const int* forbiddenLocs, int forbiddenCount);
+ // ONE combined poll — the JS worker calls this every ~90ms; takes the snapshot lock and
+ // copies the buffer ONCE (vs the old kgePoll/kgeCandidates/kgeInsights/kgeOwnership which
+ // each locked + full-copied separately). Fills caller-owned buffers:
+diff --git a/scripts/build-eval.sh b/scripts/build-eval.sh
+index bb665b0..38b676a 100755
+--- a/scripts/build-eval.sh
++++ b/scripts/build-eval.sh
+@@ -7,12 +7,12 @@
+ #
+ # Mixed C++ standard: webgpubackend.cpp needs C++20 (webgpu_cpp.h), but KataGo's
+ # fileutils.cpp breaks under C++20 — so compile per-file, then link.
+-set -euo pipefail
++set -eo pipefail
+ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ EMSDK_DIR="${EMSDK_DIR:-$HOME/emsdk}"
+ source "$EMSDK_DIR/emsdk_env.sh" >/dev/null 2>&1
+ cd "$ROOT/cpp"
+-OBJ="$ROOT/cpp/build-wasm/obj"; mkdir -p "$OBJ"
++OBJ="${KGE_OBJ_DIR:-$ROOT/cpp/build-wasm/obj}"; mkdir -p "$OBJ"
+ 
+ CFLAGS=( -O2 -fexceptions -DNO_GIT_REVISION -DHALF_ENABLE_CPP11_CFENV=0
+          -I external -isystem external/filesystem-1.5.8/include
+@@ -24,7 +24,7 @@ CFLAGS=( -O2 -fexceptions -DNO_GIT_REVISION -DHALF_ENABLE_CPP11_CFENV=0
+ # (kataeval.js, no search sources, runs on the main thread).
+ MANIFESTS=( kataeval/sources.txt )
+ OUTNAME=kataeval
+-EXPORTS=_kgeLoad,_kgeEval,_kgeEvalSeq,_kgeEvalBatch,_kgeSearch,_kgeSetGumbel,_kgeSetPolicyOptimism,_kgeError,_kgeBoardSize,_kgeModelVersion,_kgeBackendIsGpu,_kgeSetForceCpu,_kgeSetFp16,_malloc,_free
++EXPORTS=_kgeSetRootPassAllowed,_kgeSearchBoard,_kgeLoad,_kgeEval,_kgeEvalSeq,_kgeEvalBatch,_kgeSearch,_kgeSetGumbel,_kgeSetPolicyOptimism,_kgeError,_kgeBoardSize,_kgeModelVersion,_kgeBackendIsGpu,_kgeSetForceCpu,_kgeSetFp16,_malloc,_free
+ LINKEXTRA=( -sINITIAL_MEMORY=64MB )
+ if [ "${MT:-0}" = 1 ]; then
+   CFLAGS+=( -pthread -DKGE_THREADS )
+@@ -33,11 +33,12 @@ if [ "${MT:-0}" = 1 ]; then
+   EXPORTS="$EXPORTS,_kgeSearchKata,_kgeEvalSeqKata,_kgeSearchBegin,_kgePollAll,_kgePonderBegin,_kgeStopSearch,_kgeSetStrength,_kgeSetPolicyOptimism"
+   # 512MB initial so big nets (b18/b20, loaded ~2x in CPU) fit WITHOUT triggering
+   # threaded-WASM memory growth (a fragile path that traps with "unaligned accesses").
+-  LINKEXTRA=( -pthread -sPTHREAD_POOL_SIZE=33 -sINITIAL_MEMORY=512MB )  # 1 NN server + up to 32 search threads
++  LINKEXTRA=( -pthread -sPTHREAD_POOL_SIZE=4 -sINITIAL_MEMORY=512MB )  # 1 NN server + up to 32 search threads
+ fi
+ 
+ # Read the canonical dependency manifest(s) (one clean dep, one source of truth).
+-mapfile -t SRCS < <(cat "${MANIFESTS[@]}" | grep -vE '^\s*(#|$)')
++SRCS=()
++while IFS= read -r line; do SRCS+=("$line"); done < <(cat "${MANIFESTS[@]}" | grep -vE '^[[:space:]]*(#|$)')
+ echo "==> $OUTNAME: ${#SRCS[@]} sources from ${MANIFESTS[*]}"
+ 
+ OBJS=()
+@@ -47,9 +48,10 @@ for f in "${SRCS[@]}"; do
+   if [ "$f" = "kataeval/backend_gpu.cpp" ]; then
+     std=c++20                                        # includes webgpubackend.cpp (webgpu_cpp.h)
+   elif [ "$f" = "kataeval/backend_cpu.cpp" ]; then
+-    extra=( -DUSE_EIGEN_BACKEND -isystem /usr/include/eigen3 )   # includes eigenbackend.cpp
++    extra=( -DUSE_EIGEN_BACKEND -isystem /opt/homebrew/include/eigen3 )   # includes eigenbackend.cpp
+   fi
+   o="$OBJ/$(echo "$f" | tr '/.' '__').o"
++  if [ "${REUSE_OBJECTS:-0}" = 1 ] && [ -s "$o" ]; then OBJS+=("$o"); continue; fi
+   emcc -c "$f" -std=$std "${CFLAGS[@]}" "${extra[@]}" -o "$o"
+   OBJS+=("$o")
+ done
+@@ -61,7 +63,7 @@ ASSERT=( )
+ if [ "${ASSERTIONS:-0}" = 1 ]; then ASSERT=( -sASSERTIONS=2 ); echo "==> ASSERTIONS on"; fi
+ 
+ echo "==> linking -> web/demo/$OUTNAME.js"
+-emcc "${OBJS[@]}" --use-port=emdawnwebgpu -sUSE_ZLIB=1 \
++em++ "${OBJS[@]}" --use-port=emdawnwebgpu -sUSE_ZLIB=1 \
+   -fexceptions \
+   -sASYNCIFY -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 \
+   -sSTACK_SIZE=16MB "${LINKEXTRA[@]}" "${ASSERT[@]}" \
+@@ -79,15 +81,15 @@ bundle() { [ -f "$1" ] && { cp "$1" "$ROOT/web/demo/$2"; echo "==> bundled $(bas
+ # g170-b6 ~81% on raw policy / ~56% at 100v MCTS). Training is ongoing, so default to the
+ # NEWEST exported checkpoint (auto-picks as new ones land); override with $B5_NET.
+ : "${B5_NET:=$(ls -t /srv/nfs/fleet/katago-b6-train/run/export_b5_s*M/model.bin.gz 2>/dev/null | head -1)}"
+-bundle "${B5_NET:-}" model-b5c192.bin.gz
++bundle "${B5_NET:-}" model-b5c192.bin.gz || true
+ # g170 nets (modelVersion 8, plain residual + gpool) — kept for comparison.
+-bundle "$ROOT/cpp/tests/models/g170-b6c96-s175395328-d26788732.bin.gz"     model-b6c96.bin.gz
+-bundle "$ROOT/cpp/tests/models/g170e-b10c128-s1141046784-d204142634.bin.gz" model-b10c128.bin.gz
++bundle "$ROOT/cpp/tests/models/g170-b6c96-s175395328-d26788732.bin.gz"     model-b6c96.bin.gz || true
++bundle "$ROOT/cpp/tests/models/g170e-b10c128-s1141046784-d204142634.bin.gz" model-b10c128.bin.gz || true
+ # Stronger nets, not committed: supply via $B20_NET / $B18_NET, else skipped — the
+ # selector still offers them and shows a friendly note if not bundled. b20c256 is
+ # g170 (plain residual); b18c384nbt is modelVersion 14 (nested-bottleneck + mish8).
+-bundle "${B20_NET:-/srv/nfs/fleet/go/models_ref/bin_gz/kata1-b20c256x2-s5303129600-d1228401921.bin.gz}" model-b20c256.bin.gz
+-bundle "${B18_NET:-/srv/nfs/fleet/go/models_ref/bin_gz/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz}" model-b18c384nbt.bin.gz
++bundle "${B20_NET:-/srv/nfs/fleet/go/models_ref/bin_gz/kata1-b20c256x2-s5303129600-d1228401921.bin.gz}" model-b20c256.bin.gz || true
++bundle "${B18_NET:-/srv/nfs/fleet/go/models_ref/bin_gz/kata1-b18c384nbt-s9996604416-d4316597426.bin.gz}" model-b18c384nbt.bin.gz || true
+ # modelVersion 17 transformer (RMSNorm + attention + SwiGLU) — a small TEST net
+ # (random-ish weights, weak play) bundled to prove the browser runs the v17 stack.
+-bundle "$ROOT/cpp/tests/models/b4c256h4nbttflrs-fson-silu-rsnh.bin.gz" model-b4c256nbttf.bin.gz
++bundle "$ROOT/cpp/tests/models/b4c256h4nbttflrs-fson-silu-rsnh.bin.gz" model-b4c256nbttf.bin.gz || true
